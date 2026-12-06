@@ -65,7 +65,7 @@ const THEMES = {
     accentDim: "rgba(79,70,229,0.08)", accentGlow: "rgba(79,70,229,0.15)",
     greenDim: "rgba(22,163,74,0.08)",
     amberDim: "rgba(217,119,6,0.07)", slateDim: "rgba(100,116,139,0.06)",
-    btn: "rgba(0,0,0,0.04)", track: "rgba(0,0,0,0.06)", weekendBg: "#EEF0F3", scroll: "#D1D5DB",
+    btn: "rgba(0,0,0,0.04)", track: "rgba(0,0,0,0.06)", weekendBg: "#EEF0F3", scroll: "#D1D5DB", greenText: "#15803D",
   },
   dark: {
     bg: "#0F1115", surface: "#171A21", surfaceAlt: "#1D2129",
@@ -74,7 +74,7 @@ const THEMES = {
     accentDim: "rgba(99,102,241,0.14)", accentGlow: "rgba(99,102,241,0.25)",
     greenDim: "rgba(74,222,128,0.07)",
     amberDim: "rgba(251,191,36,0.07)", slateDim: "rgba(148,163,184,0.07)",
-    btn: "rgba(255,255,255,0.06)", track: "rgba(255,255,255,0.1)", weekendBg: "#14171D", scroll: "#374151",
+    btn: "rgba(255,255,255,0.06)", track: "rgba(255,255,255,0.1)", weekendBg: "#14171D", scroll: "#374151", greenText: "#4ADE80",
   },
 };
 // Styles reference CSS variables so switching themes is just flipping data-theme on <html>.
@@ -127,16 +127,24 @@ const getAdjacentWeek = (wk, off) => {
 const emptyWeek = () => { const days = {}; DAYS.forEach(d => { days[d] = {}; BLOCKS.forEach(b => { days[d][b.key] = []; }); }); return { priorities: "", days }; };
 const emptyLists = () => { const l = {}; LISTS.forEach(li => { l[li.key] = []; }); return l; };
 
-// Parse task text for bold (*) and bold+red (**) prefixes
+// Leading markers, combinable in any order: ** bold red, * bold, >> admin, ^ green ("talk to someone").
 const parseTaskText = (text) => {
-  if (text.startsWith(">>")) return { display: text.slice(2).trim(), bold: false, red: false, admin: true };
-  if (text.startsWith("**")) return { display: text.slice(2), bold: true, red: true };
-  if (text.startsWith("*")) return { display: text.slice(1), bold: true, red: false };
-  return { display: text, bold: false, red: false };
+  const f = { bold: false, red: false, admin: false, green: false };
+  let i = 0;
+  for (;;) {
+    let j = i;
+    while (text[j] === " ") j++;
+    if (text.startsWith(">>", j)) { f.admin = true; i = j + 2; }
+    else if (text.startsWith("**", j)) { f.red = f.bold = true; i = j + 2; }
+    else if (text[j] === "*") { f.bold = true; i = j + 1; }
+    else if (text[j] === "^") { f.green = true; i = j + 1; }
+    else break;
+  }
+  return { ...f, display: i ? text.slice(i).trimStart() : text };
 };
 
 // List order: open "**" red tasks, open tasks, open ">>" admin tasks, then completed. Stable sort keeps manual order within each group.
-const taskRank = (t) => (t.done ? 3 : t.text.startsWith("**") ? 0 : t.text.startsWith(">>") ? 2 : 1);
+const taskRank = (t) => { if (t.done) return 3; const p = parseTaskText(t.text); return p.red ? 0 : p.admin ? 2 : 1; };
 const sortTasks = (arr) => arr.sort((a, b) => taskRank(a) - taskRank(b));
 const sortWeek = (wk) => { Object.values(wk?.days || {}).forEach(day => Object.values(day || {}).forEach(a => Array.isArray(a) && sortTasks(a))); return wk; };
 const sortLists = (l) => { Object.values(l || {}).forEach(a => Array.isArray(a) && sortTasks(a)); return l; };
@@ -201,7 +209,7 @@ function TaskItem({ task, onToggle, onUpdate, onDelete, dragType, dragZone, inde
           style={{
             flex: 1, fontSize: 13, fontFamily: font.body, cursor: "text",
             textDecoration: task.done ? "line-through" : "none",
-            color: task.done ? C.dim : parsed.red ? C.danger : C.text,
+            color: task.done ? C.dim : parsed.red ? C.danger : parsed.green ? C.greenText : C.text,
             fontWeight: parsed.bold ? 700 : 400,
             fontStyle: parsed.admin ? "italic" : "normal",
             lineHeight: 1.35, wordBreak: "break-word",
@@ -292,6 +300,7 @@ function HamburgerMenu({ onExport }) {
                 ["Check off a task", "Tap the checkbox to mark it done (it'll dim and strikethrough)"],
                 ["Drag & drop", "Drag tasks between blocks, days, or sidebar lists. Drag within a list to reorder"],
                 ["Bold a task", "Type * before the text (e.g., *Important call) to make it bold"],
+                ["Green (talk to someone)", "Type ^ before the text (e.g., ^Raju - DBA question) to turn it green, for things to raise with someone when you see them. Combines with *, ** and >>; red wins over green"],
                 ["Bold + red", "Type ** before the text (e.g., **URGENT deadline) for bold red. Red tasks always sit at the top of their list"],
                 ["Admin task", "Type >> before the text (e.g., >>Expense report) for an italic task marked (A) that stays below your regular tasks"],
                 ["4pm red alert", "Any red task still open for today after 4pm shows a banner at the top, and triggers an email and phone push"],
@@ -1291,7 +1300,7 @@ export default function WeeklyPlanner() {
   const todayIndex = now.getDay() - 1;
   const todayName = todayIndex >= 0 && todayIndex < 5 ? DAYS[todayIndex] : (todayIndex >= 5 || todayIndex === -1 ? "Weekend" : null);
   const openRedToday = isCurrentWeek && now.getHours() >= 16 && weekData
-    ? BLOCKS.flatMap(b => (weekData.days[todayName]?.[b.key] || []).filter(t => !t.done && t.text.startsWith("**")).map(t => ({ ...t, block: b.label })))
+    ? BLOCKS.flatMap(b => (weekData.days[todayName]?.[b.key] || []).filter(t => !t.done && parseTaskText(t.text).red).map(t => ({ ...t, block: b.label })))
     : [];
 
   if (loading) return (
@@ -1424,7 +1433,7 @@ export default function WeeklyPlanner() {
                 </div>
                 {openRedToday.map(t => (
                   <div key={t.id} style={{ fontSize: 13, color: C.text, lineHeight: 1.6 }}>
-                    {"•"} {t.text.slice(2)} <span style={{ color: C.muted, fontSize: 11 }}>({t.block})</span>
+                    {"•"} {parseTaskText(t.text).display} <span style={{ color: C.muted, fontSize: 11 }}>({t.block})</span>
                   </div>
                 ))}
               </div>

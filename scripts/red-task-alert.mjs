@@ -35,12 +35,17 @@ export function plannerDay({ y, m, d, weekday }) {
   };
 }
 
+// Leading task markers (any order): ** red, * bold, >> admin, ^ green. Mirrors parseTaskText in the app.
+const MARKERS_RE = /^(?: *(?:>>|\*\*|\*|\^))*/;
+
 export function openRedTasks(week, dayName) {
   const day = week?.days?.[dayName] || {};
   return BLOCKS.flatMap((block) =>
     (day[block] || [])
-      .filter((t) => !t.done && typeof t.text === "string" && t.text.startsWith("**"))
-      .map((t) => ({ text: t.text.slice(2).trim(), block }))
+      .filter((t) => !t.done && typeof t.text === "string")
+      .map((t) => ({ prefix: t.text.match(MARKERS_RE)[0], text: t.text }))
+      .filter((t) => t.prefix.includes("**"))
+      .map((t) => ({ text: t.text.slice(t.prefix.length).trim(), block }))
   );
 }
 
