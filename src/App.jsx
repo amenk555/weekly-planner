@@ -188,15 +188,16 @@ function ReorderDropZone({ onDrop, children }) {
 function TaskItem({ task, onToggle, onUpdate, onDelete, dragType, dragZone, index }) {
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(task.text);
+  const [dragging, setDragging] = useState(false);
   const ref = useRef(null);
   useEffect(() => { if (editing && ref.current) ref.current.focus(); }, [editing]);
   const save = () => { if (text.trim()) onUpdate(task.id, text.trim()); else onDelete(task.id); setEditing(false); };
   const parsed = parseTaskText(task.text);
   return (
     <div draggable={!editing}
-      onDragStart={e => { dragPayload = { task: { ...task }, type: dragType, zone: dragZone, index }; e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", task.id); e.currentTarget.style.opacity = "0.4"; }}
-      onDragEnd={e => { e.currentTarget.style.opacity = "1"; }}
-      style={{ display: "flex", alignItems: "flex-start", gap: 7, padding: "3px 6px", borderRadius: 6, background: task.done ? C.surfaceAlt : "transparent", cursor: editing ? "text" : "grab", opacity: task.done ? 0.45 : 1, transition: "all 0.15s" }}>
+      onDragStart={e => { dragPayload = { task: { ...task }, type: dragType, zone: dragZone, index }; e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", task.id); setDragging(true); }}
+      onDragEnd={() => setDragging(false)}
+      style={{ display: "flex", alignItems: "flex-start", gap: 7, padding: "3px 6px", borderRadius: 6, background: task.done ? C.surfaceAlt : "transparent", cursor: editing ? "text" : "grab", opacity: dragging ? 0.4 : task.done ? 0.45 : 1, transition: "all 0.15s" }}>
       <button onClick={() => onToggle(task.id)} style={{ width: 16, height: 16, minWidth: 16, marginTop: 1, borderRadius: 4, padding: 0, border: task.done ? "none" : `1.5px solid ${C.dim}`, background: task.done ? C.accent : "transparent", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center" }}>
         {task.done && <svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2 5L4.5 7.5L8 3" stroke="white" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/></svg>}
       </button>
@@ -1316,7 +1317,7 @@ export default function WeeklyPlanner() {
     const items = [];
     tasks.forEach((task, i) => {
       items.push(
-        <ReorderDropZone key={`drop-${i}`} onDrop={(payload) => onDropAt(payload, i)}>
+        <ReorderDropZone key={task.id} onDrop={(payload) => onDropAt(payload, i)}>
           <TaskItem task={task} dragType={dragType} dragZone={dragZone} index={i}
             onToggle={onToggle} onUpdate={onUpdate} onDelete={onDelete} />
         </ReorderDropZone>
