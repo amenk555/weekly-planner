@@ -210,7 +210,7 @@ function TaskItem({ task, onToggle, onUpdate, onDelete, dragType, dragZone, inde
           style={{
             flex: 1, fontSize: 13, fontFamily: font.body, cursor: "text",
             textDecoration: task.done ? "line-through" : "none",
-            color: task.done ? C.dim : parsed.red ? C.danger : parsed.green ? C.greenText : C.text,
+            color: task.done ? C.dim : parsed.red ? C.danger : parsed.green ? C.greenText : parsed.admin ? C.muted : C.text,
             fontWeight: parsed.bold ? 700 : 400,
             fontStyle: parsed.admin ? "italic" : "normal",
             lineHeight: 1.35, wordBreak: "break-word",
