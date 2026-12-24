@@ -1,4 +1,4 @@
-import { useState, useEffect, useLayoutEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from "react";
 import { createClient } from "@supabase/supabase-js";
 
 const SUPABASE_URL = "https://vsepkhuppboolbtbkszj.supabase.co";
@@ -308,7 +308,7 @@ function HamburgerMenu({ onExport }) {
                 ["Running Lists", "The left sidebar has persistent lists that carry across weeks: This Week, Next 30 Days, Radar, Think, and Other"],
                 ["Roll Day", "Move today\u2019s incomplete tasks to tomorrow, keeping them in their same blocks (Mon\u2013Thu only)"],
                 ["Roll Week", "At the end of the week, carry incomplete tasks forward to next Monday, keeping each one in its Morning, Afternoon or Admin block"],
-                ["Notes", "Tap \u270E Notes to open your notes beside the planner (drag its edge to resize). Start lines with - or 1. for lists, [] for checkboxes, and use Add to planner to turn highlighted lines into tasks. On a computer, Shift+Alt+Up/Down moves the current or highlighted lines. Highlight lines and press Group by name to pull every \"Name...\" line to the top in A\u2013Z order"],
+                ["Notes", "Tap \u270E Notes to open your notes beside the planner (drag its edge to resize). Start lines with - or 1. for lists, [] for checkboxes; pasted links turn blue (click into one for an Open link button, or Ctrl+click). Use Add to planner to turn highlighted lines into tasks. On a computer, Shift+Alt+Up/Down moves the current or highlighted lines. Highlight lines and press Group by name to pull every \"Name...\" line to the top in A\u2013Z order"],
                 ["Collapse / Expand", "Tap a day header to collapse that day, or use the Collapse button to toggle all days"],
                 ["Undo", "Made a mistake? Tap the \u21B6 button at the top (or press Ctrl+Z on a computer) to undo your last change. Deleting a task also shows a banner with what was deleted and an Undo button"],
                 ["Navigate weeks", "Use \u2039 \u203A arrows to move between weeks, or tap Today to jump back"],
@@ -515,16 +515,40 @@ const toggleCheckboxAt = (ta, lineStart, onChange) => {
 };
 
 // Styled copy of the text drawn behind a transparent textarea, so checkboxes and done items render while editing stays native.
-function NotesMirror({ text }) {
+// http(s) and www. links; trailing punctuation is left out so "see https://x.com." links just the URL.
+const URL_RE = /\b(?:https?:\/\/|www\.)[^\s<>"']*[^\s<>"'.,;:!?)\]}]/gi;
+const findLinks = (text) => [...text.matchAll(URL_RE)].map(m => ({
+  start: m.index, end: m.index + m[0].length, url: /^www\./i.test(m[0]) ? `https://${m[0]}` : m[0],
+}));
+
+function NotesMirror({ text, links }) {
+  // Wraps the parts of `str` (which starts at absolute offset `at`) that fall inside a link.
+  const seg = (str, at) => {
+    const out = [];
+    let pos = 0;
+    links.forEach(l => {
+      const a = Math.max(l.start - at, pos), b = Math.min(l.end - at, str.length);
+      if (b <= a) return;
+      if (a > pos) out.push(str.slice(pos, a));
+      out.push(<span key={l.start + ":" + a} className="nlink" data-link={l.start}>{str.slice(a, b)}</span>);
+      pos = b;
+    });
+    if (pos < str.length) out.push(str.slice(pos));
+    return out.length ? out : str;
+  };
+  let at = 0;
   return text.split("\n").map((line, i) => {
+    const ls = at;
+    at += line.length + 1;
     const cb = line.match(/^(\s*)\[([ xX])\]( ?)(.*)$/);
     if (cb) {
       const done = cb[2] !== " ";
-      return <div key={i}>{cb[1]}<span className={`nchk${done ? " done" : ""}`}>[{cb[2]}]</span>{cb[3]}<span className={done ? "ndone" : ""}>{cb[4] || "\u200B"}</span></div>;
+      const restAt = ls + cb[1].length + 3 + cb[3].length;
+      return <div key={i}>{cb[1]}<span className={`nchk${done ? " done" : ""}`}>[{cb[2]}]</span>{cb[3]}<span className={done ? "ndone" : ""}>{cb[4] ? seg(cb[4], restAt) : "\u200B"}</span></div>;
     }
     const b = line.match(/^(\s*)([-\u2022\u2014*]|\d+[.)])([ \u00A0].*)$/);
-    if (b) return <div key={i}>{b[1]}<span className={b[2] === "-" ? "nbul ndash" : "nbul"}>{b[2]}</span>{b[3]}</div>;
-    return <div key={i}>{line || "\u200B"}</div>;
+    if (b) return <div key={i}>{b[1]}<span className={b[2] === "-" ? "nbul ndash" : "nbul"}>{b[2]}</span>{seg(b[3], ls + b[1].length + b[2].length)}</div>;
+    return <div key={i}>{line ? seg(line, ls) : "\u200B"}</div>;
   });
 }
 
@@ -627,10 +651,35 @@ function NotesEditor({ value, onChange, taRef }) {
     }
   };
 
+  const links = useMemo(() => findLinks(text), [text]);
+  const wrapRef = useRef(null);
+  const [linkChip, setLinkChip] = useState(null);
+  const linkAt = (pos) => links.find(l => pos >= l.start && pos <= l.end);
+
+  // Show an "Open link" chip under the link the caret is in (works on touch, where Ctrl+click doesn't exist).
+  const updateLinkChip = () => {
+    const ta = taRef.current;
+    const link = ta && ta.selectionStart === ta.selectionEnd && document.activeElement === ta ? linkAt(ta.selectionStart) : null;
+    if (!link) return setLinkChip(null);
+    const spans = mirrorRef.current?.querySelectorAll(`[data-link="${link.start}"]`);
+    const rects = spans?.length ? spans[spans.length - 1].getClientRects() : null;
+    const box = wrapRef.current?.getBoundingClientRect();
+    if (!rects?.length || !box) return setLinkChip(null);
+    const r = rects[rects.length - 1];
+    const top = r.bottom - box.top + 4;
+    if (top < 0 || top > box.height - 24) return setLinkChip(null);
+    setLinkChip({ url: link.url, top, left: Math.max(8, Math.min(r.right - box.left - 90, box.width - 120)) });
+  };
+  useEffect(updateLinkChip, [text]);
+
   const onClick = (e) => {
     const ta = e.target;
     if (ta.selectionStart !== ta.selectionEnd) return;
     const pos = ta.selectionStart;
+    if (e.ctrlKey || e.metaKey) {
+      const link = linkAt(pos);
+      if (link) { window.open(link.url, "_blank", "noopener,noreferrer"); return; }
+    }
     const { start } = lineBounds(ta.value, pos);
     const m = ta.value.slice(start).match(CHECKBOX_RE);
     if (m && pos >= start + m[1].length && pos <= start + m[1].length + 3) toggleCheckboxAt(ta, start, onChange);
@@ -642,7 +691,7 @@ function NotesEditor({ value, onChange, taRef }) {
     whiteSpace: "pre-wrap", overflowWrap: "break-word", wordBreak: "normal", overflowY: "scroll",
   };
   return (
-    <div style={{ position: "relative", flex: 1, minHeight: 0, background: C.surfaceAlt }}>
+    <div ref={wrapRef} style={{ position: "relative", flex: 1, minHeight: 0, background: C.surfaceAlt }}>
       <style>{`
         .notes-ta, .notes-mirror { scrollbar-width: thin; scrollbar-color: ${C.scroll} transparent; }
         .notes-ta::selection { background: ${C.accentGlow}; color: transparent; }
@@ -652,17 +701,25 @@ function NotesEditor({ value, onChange, taRef }) {
         .notes-mirror .nchk.done::after { content: ""; position: absolute; left: 50%; top: 45%; width: 3px; height: 7px; transform: translate(-50%, -50%) rotate(45deg); border: solid #fff; border-width: 0 2px 2px 0; }
         .notes-mirror .ndone { color: ${C.dim}; text-decoration: line-through; }
         .notes-mirror .nbul { color: ${C.accent}; }
+        .notes-mirror .nlink { color: ${C.accent}; text-decoration: underline; text-underline-offset: 2px; }
         .notes-mirror .ndash { position: relative; color: transparent; }
         .notes-mirror .ndash::before { content: "\u2013"; position: absolute; left: -3.5px; top: -1px; font-weight: 700; color: ${C.text}; }
       `}</style>
       <div ref={mirrorRef} className="notes-mirror" aria-hidden="true" style={{ ...shared, color: C.text, pointerEvents: "none" }}>
-        <NotesMirror text={text} />
+        <NotesMirror text={text} links={links} />
       </div>
       <textarea ref={taRef} className="notes-ta" value={text} spellCheck
         onChange={e => onChange(e.target.value)} onKeyDown={onKeyDown} onClick={onClick}
-        onScroll={e => { if (mirrorRef.current) mirrorRef.current.scrollTop = e.target.scrollTop; }}
+        onSelect={updateLinkChip} onBlur={() => setLinkChip(null)}
+        onScroll={e => { if (mirrorRef.current) mirrorRef.current.scrollTop = e.target.scrollTop; updateLinkChip(); }}
         placeholder={"Jot down anything...\n\n- Start a line with - or 1. for a list\n[ ] Start a line with [] for a checkbox"}
         style={{ ...shared, width: "100%", height: "100%", resize: "none", outline: "none", background: "transparent", color: "transparent", caretColor: C.text }} />
+      {linkChip && (
+        <a href={linkChip.url} target="_blank" rel="noopener noreferrer" onMouseDown={e => e.preventDefault()} title={linkChip.url}
+          style={{ position: "absolute", top: linkChip.top, left: linkChip.left, zIndex: 2, display: "flex", alignItems: "center", gap: 4, padding: "3px 9px", borderRadius: 6, background: C.surface, border: `1px solid ${C.border}`, boxShadow: "0 4px 12px rgba(0,0,0,0.12)", color: C.accent, fontSize: 12, fontWeight: 600, fontFamily: font.body, textDecoration: "none", whiteSpace: "nowrap" }}>
+          Open link {"\u2197"}
+        </a>
+      )}
     </div>
   );
 }
@@ -820,7 +877,7 @@ function NotesPanel({ note, onSave, onClose, saving, defaultDay, onSend, docked,
       </div>
       <NotesEditor value={note} onChange={onSave} taRef={taRef} />
       <div style={{ padding: "6px 20px", fontSize: 11, color: C.dim, borderTop: `1px solid ${C.border}`, background: C.surface }}>
-        <b>-</b> or <b>1.</b> list {"\u00B7"} <b>[]</b> checkbox {"\u00B7"} {docked ? <><b>Tab</b> indent {"\u00B7"} <b>Ctrl+Enter</b> make/check a box {"\u00B7"} <b>Shift+Alt+\u2191\u2193</b> move lines</> : "tap a box to check it"}
+        <b>-</b> or <b>1.</b> list {"\u00B7"} <b>[]</b> checkbox {"\u00B7"} {docked ? <><b>Tab</b> indent {"\u00B7"} <b>Ctrl+Enter</b> make/check a box {"\u00B7"} <b>Ctrl+click</b> open a link {"\u00B7"} <b>Shift+Alt+\u2191\u2193</b> move lines</> : "tap a box to check it"}
       </div>
     </>
   );
