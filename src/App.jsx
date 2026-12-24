@@ -310,6 +310,7 @@ function HamburgerMenu({ onExport }) {
                 ["Roll Week", "At the end of the week, carry incomplete tasks forward to next Monday, keeping each one in its Morning, Afternoon or Admin block"],
                 ["Notes", "Tap \u270E Notes to open your notes beside the planner (drag its edge to resize). Start lines with - or 1. for lists, [] for checkboxes, and use Add to planner to turn highlighted lines into tasks. On a computer, Shift+Alt+Up/Down moves the current or highlighted lines. Highlight lines and press Group by name to pull every \"Name...\" line to the top in A\u2013Z order"],
                 ["Collapse / Expand", "Tap a day header to collapse that day, or use the Collapse button to toggle all days"],
+                ["Undo", "Made a mistake? Tap the \u21B6 button at the top (or press Ctrl+Z on a computer) to undo your last change. Deleting a task also shows a banner with what was deleted and an Undo button"],
                 ["Navigate weeks", "Use \u2039 \u203A arrows to move between weeks, or tap Today to jump back"],
               ].map(([title, desc], i) => (
                 <div key={i} style={{ display: "flex", gap: 10, marginBottom: 10 }}>
@@ -867,7 +868,12 @@ function PriorityPills({ value, onChange }) {
 
   const commit = (next) => { setItems(next); onChange(joined(next)); };
   const update = (i, text) => commit(items.map((t, j) => (j === i ? text.replace(/\n/g, " ") : t)));
-  const remove = (i, focusPrev) => { commit(items.filter((_, j) => j !== i)); if (focusPrev && i > 0) setFocusIdx(i - 1); };
+  const remove = (i, focusPrev) => {
+    const next = items.filter((_, j) => j !== i);
+    setItems(next);
+    onChange(joined(next), items[i]?.trim() || null);
+    if (focusPrev && i > 0) setFocusIdx(i - 1);
+  };
   const insertAt = (i) => { const next = [...items]; next.splice(i, 0, ""); setItems(next); setFocusIdx(i); };
 
   const onKeyDown = (e, i) => {
@@ -999,6 +1005,23 @@ export default function WeeklyPlanner() {
   const inFlight = useRef({});
   const weekKeyRef = useRef(null);
   weekKeyRef.current = `planner-week:${currentWeek}`;
+  const weekDataRef = useRef(null);
+  weekDataRef.current = weekData;
+  const listsRef = useRef(null);
+  listsRef.current = runningLists;
+
+  // Undo: each user action records the week/lists state before and after it. Undo restores only the
+  // sections that action changed, so edits synced from another device since then are kept.
+  const undoStack = useRef([]);
+  const recording = useRef(null);
+  const [undoLabel, setUndoLabel] = useState(null);
+  const [toast, setToast] = useState(null);
+  const toastTimer = useRef(null);
+  const showToast = (text, canUndo, ms) => {
+    clearTimeout(toastTimer.current);
+    setToast({ text, canUndo });
+    toastTimer.current = setTimeout(() => setToast(null), ms);
+  };
   const isCurrentWeek = currentWeek === getWeekKey(new Date());
 
   const swipeHandlers = useSwipe(
@@ -1132,29 +1155,75 @@ export default function WeeklyPlanner() {
   };
 
   const updateWeek = (updater) => {
+    const rec = recording.current;
     setWeekData(prev => {
       const next = typeof updater === "function" ? updater(JSON.parse(JSON.stringify(prev))) : updater;
       sortWeek(next);
+      if (rec) { if (!("weekBefore" in rec)) rec.weekBefore = prev; rec.weekAfter = next; }
       debouncedSave(`planner-week:${currentWeek}`, next); return next;
     });
   };
   const sendNotesToPlanner = (lines, target) => {
     const tasks = lines.map(text => ({ id: genId(), text, done: false }));
-    if (target.type === "week") updateWeek(w => { w.days[target.day][target.block].push(...tasks); return w; });
-    else updateLists(l => { (l[target.list] = l[target.list] || []).push(...tasks); return l; });
+    withUndo(`Added ${tasks.length} task${tasks.length === 1 ? "" : "s"} from notes`, () => {
+      if (target.type === "week") updateWeek(w => { w.days[target.day][target.block].push(...tasks); return w; });
+      else updateLists(l => { (l[target.list] = l[target.list] || []).push(...tasks); return l; });
+    });
   };
   const updateLists = (updater) => {
+    const rec = recording.current;
     setRunningLists(prev => {
       const next = typeof updater === "function" ? updater(JSON.parse(JSON.stringify(prev))) : updater;
       sortLists(next);
+      if (rec) { if (!("listsBefore" in rec)) rec.listsBefore = prev; rec.listsAfter = next; }
       debouncedSave("planner-running-lists", next); return next;
     });
   };
 
-  const addTask = (day, block, text) => { updateWeek(w => { w.days[day][block].push({ id: genId(), text, done: false }); return w; }); };
-  const toggleTask = (day, block, id) => { updateWeek(w => { toggleAndReposition(w.days[day][block], id); return w; }); };
-  const editTask = (day, block, id, text) => { updateWeek(w => { const t = w.days[day][block].find(x => x.id === id); if (t) t.text = text; return w; }); };
-  const deleteTask = (day, block, id) => { updateWeek(w => { w.days[day][block] = w.days[day][block].filter(x => x.id !== id); return w; }); };
+  const withUndo = (label, fn, toastIt) => {
+    const rec = { label, weekKey: weekKeyRef.current };
+    recording.current = rec;
+    try { fn(); } finally { recording.current = null; }
+    undoStack.current.push(rec);
+    if (undoStack.current.length > 50) undoStack.current.shift();
+    setUndoLabel(label);
+    if (toastIt) showToast(label, true, 8000);
+  };
+
+  const undo = () => {
+    const rec = undoStack.current.pop();
+    setUndoLabel(undoStack.current.at(-1)?.label || null);
+    if (!rec) return;
+    if (rec.weekAfter && rec.weekKey !== weekKeyRef.current) {
+      showToast("That change was made on another week, so it can't be undone from here", false, 4000);
+      return;
+    }
+    const clone = (v) => JSON.parse(JSON.stringify(v));
+    if (rec.weekAfter) updateWeek(cur => clone(mergeStored(rec.weekKey, rec.weekAfter, rec.weekBefore, cur)));
+    if (rec.listsAfter) updateLists(cur => clone(mergeStored("planner-running-lists", rec.listsAfter, rec.listsBefore, cur)));
+    showToast(`Undid: ${rec.label}`, false, 2500);
+  };
+  const undoRef = useRef(undo);
+  undoRef.current = undo;
+  useEffect(() => {
+    const onKey = (e) => {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "z") return;
+      if (e.target.closest?.("input, textarea, [contenteditable='true']")) return;
+      e.preventDefault();
+      undoRef.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const quote = (text) => `\u201C${(parseTaskText(text || "").display || "task").slice(0, 60)}\u201D`;
+  const findWeekTask = (day, block, id) => weekDataRef.current?.days?.[day]?.[block]?.find(t => t.id === id);
+  const findListTask = (ln, id) => listsRef.current?.[ln]?.find(t => t.id === id);
+
+  const addTask = (day, block, text) => withUndo(`Added ${quote(text)}`, () => updateWeek(w => { w.days[day][block].push({ id: genId(), text, done: false }); return w; }));
+  const toggleTask = (day, block, id) => { const t0 = findWeekTask(day, block, id); withUndo(`${t0?.done ? "Unchecked" : "Checked off"} ${quote(t0?.text)}`, () => updateWeek(w => { toggleAndReposition(w.days[day][block], id); return w; })); };
+  const editTask = (day, block, id, text) => { if (findWeekTask(day, block, id)?.text === text) return; withUndo(`Edited ${quote(text)}`, () => updateWeek(w => { const t = w.days[day][block].find(x => x.id === id); if (t) t.text = text; return w; })); };
+  const deleteTask = (day, block, id) => withUndo(`Deleted ${quote(findWeekTask(day, block, id)?.text)}`, () => updateWeek(w => { w.days[day][block] = w.days[day][block].filter(x => x.id !== id); return w; }), true);
 
   // Reorder within same block
   const reorderTask = (day, block, taskId, toIndex) => {
@@ -1169,10 +1238,10 @@ export default function WeeklyPlanner() {
     });
   };
 
-  const addListItem = (ln, text) => { updateLists(l => { if (!l[ln]) l[ln] = []; l[ln].push({ id: genId(), text, done: false }); return l; }); };
-  const toggleListItem = (ln, id) => { updateLists(l => { if (l[ln]) toggleAndReposition(l[ln], id); return l; }); };
-  const editListItem = (ln, id, text) => { updateLists(l => { const t = l[ln]?.find(x => x.id === id); if (t) t.text = text; return l; }); };
-  const deleteListItem = (ln, id) => { updateLists(l => { l[ln] = l[ln].filter(x => x.id !== id); return l; }); };
+  const addListItem = (ln, text) => withUndo(`Added ${quote(text)}`, () => updateLists(l => { if (!l[ln]) l[ln] = []; l[ln].push({ id: genId(), text, done: false }); return l; }));
+  const toggleListItem = (ln, id) => { const t0 = findListTask(ln, id); withUndo(`${t0?.done ? "Unchecked" : "Checked off"} ${quote(t0?.text)}`, () => updateLists(l => { if (l[ln]) toggleAndReposition(l[ln], id); return l; })); };
+  const editListItem = (ln, id, text) => { if (findListTask(ln, id)?.text === text) return; withUndo(`Edited ${quote(text)}`, () => updateLists(l => { const t = l[ln]?.find(x => x.id === id); if (t) t.text = text; return l; })); };
+  const deleteListItem = (ln, id) => withUndo(`Deleted ${quote(findListTask(ln, id)?.text)}`, () => updateLists(l => { l[ln] = l[ln].filter(x => x.id !== id); return l; }), true);
 
   const reorderListItem = (listKey, taskId, toIndex) => {
     updateLists(l => {
@@ -1187,8 +1256,9 @@ export default function WeeklyPlanner() {
     });
   };
 
-  const handleDropOnBlock = (day, block, atIndex) => (payload) => {
-    const { task, type, zone, index: srcIndex } = payload;
+  const handleDropOnBlock = (day, block, atIndex) => (payload) => withUndo(`Moved ${quote(payload.task.text)}`, () => dropOnBlock(day, block, atIndex, payload));
+  const dropOnBlock = (day, block, atIndex, payload) => {
+    const { task, type, zone } = payload;
     // Same block reorder
     if (type === "week" && zone === `${day}|${block}` && atIndex !== undefined) {
       reorderTask(day, block, task.id, atIndex);
@@ -1214,7 +1284,8 @@ export default function WeeklyPlanner() {
     }
   };
 
-  const handleDropOnList = (listName, atIndex) => (payload) => {
+  const handleDropOnList = (listName, atIndex) => (payload) => withUndo(`Moved ${quote(payload.task.text)}`, () => dropOnList(listName, atIndex, payload));
+  const dropOnList = (listName, atIndex, payload) => {
     const { task, type, zone } = payload;
     if (type === "list") {
       if (zone === listName && atIndex !== undefined) {
@@ -1272,7 +1343,7 @@ export default function WeeklyPlanner() {
 
   const handleRollDay = (selectedIds, fromDay, toDay) => {
     if (!toDay || !weekData) return;
-    updateWeek(w => {
+    withUndo(`Rolled ${selectedIds.length} task${selectedIds.length === 1 ? "" : "s"} from ${fromDay} to ${toDay}`, () => updateWeek(w => {
       BLOCKS.forEach(b => {
         const arr = w.days[fromDay]?.[b.key] || [];
         const toMove = arr.filter(t => selectedIds.includes(t.id) && !t.done);
@@ -1285,7 +1356,7 @@ export default function WeeklyPlanner() {
         });
       });
       return w;
-    });
+    }), true);
     setShowRollDay(false);
   };
   const handleRollover = async (selectedIds) => {
@@ -1348,6 +1419,11 @@ export default function WeeklyPlanner() {
 
         <div ref={headerRef} style={{ background: C.surface, borderBottom: `1px solid ${C.border}`, padding: "10px 16px 0", position: "sticky", top: 0, zIndex: 100 }}>
           <div style={{ position: "absolute", top: 10, right: 16, zIndex: 101, display: "flex", gap: 6 }}>
+            <button onClick={undo} disabled={!undoLabel} title={undoLabel ? `Undo: ${undoLabel} (Ctrl+Z)` : "Nothing to undo"} aria-label="Undo" style={{
+              background: C.btn, border: `1px solid ${C.border}`, color: C.muted, borderRadius: 8, padding: "6px 9px", cursor: undoLabel ? "pointer" : "default", opacity: undoLabel ? 1 : 0.4, lineHeight: 1, display: "flex", alignItems: "center", justifyContent: "center",
+            }}>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+            </button>
             <button onClick={toggleTheme} title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"} style={{
               background: C.btn, border: `1px solid ${C.border}`, color: C.muted, borderRadius: 8, padding: "6px 9px", cursor: "pointer", lineHeight: 1, display: "flex", alignItems: "center", justifyContent: "center",
             }}>
@@ -1359,7 +1435,7 @@ export default function WeeklyPlanner() {
             </button>
             <HamburgerMenu onExport={() => setShowExport(true)} />
           </div>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, paddingBottom: 10, paddingRight: 86, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, paddingBottom: 10, paddingRight: 126, flexWrap: "wrap" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: "1 1 auto" }}>
               <div style={{ display: "flex", flexShrink: 0 }}>
                 <button onClick={() => setCurrentWeek(getAdjacentWeek(currentWeek, -1))} style={{ background: C.btn, border: `1px solid ${C.border}`, color: C.muted, borderRadius: "6px 0 0 6px", padding: "5px 10px", cursor: "pointer", fontSize: 15 }}>{"\u2039"}</button>
@@ -1439,7 +1515,9 @@ export default function WeeklyPlanner() {
                 ))}
               </div>
             )}
-            <PriorityPills key={currentWeek} value={weekData?.priorities || ""} onChange={v => updateWeek(w => ({ ...w, priorities: v }))} />
+            <PriorityPills key={currentWeek} value={weekData?.priorities || ""} onChange={(v, removed) => removed
+              ? withUndo(`Removed priority \u201C${removed.slice(0, 60)}\u201D`, () => updateWeek(w => ({ ...w, priorities: v })), true)
+              : updateWeek(w => ({ ...w, priorities: v }))} />
 
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               {DAYS.map(day => {
@@ -1496,6 +1574,15 @@ export default function WeeklyPlanner() {
         {showRollover && <RolloverModal items={getIncompleteItems()} onConfirm={handleRollover} onCancel={() => setShowRollover(false)} />}
         {showRollDay && <RollDayModal weekData={weekData} todayName={todayName} onConfirm={handleRollDay} onCancel={() => setShowRollDay(false)} />}
         {showExport && <ExportModal currentWeek={currentWeek} lists={runningLists} onClose={() => setShowExport(false)} />}
+        {toast && (
+          <div role="status" style={{ position: "fixed", left: "50%", bottom: 20, transform: "translateX(-50%)", zIndex: 1100, display: "flex", alignItems: "center", gap: 14, maxWidth: "calc(100vw - 32px)", padding: "10px 12px 10px 16px", borderRadius: 10, background: "#111827", color: "#F9FAFB", fontSize: 13, fontFamily: font.body, boxShadow: "0 10px 30px rgba(0,0,0,0.25)" }}>
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{toast.text}</span>
+            {toast.canUndo && (
+              <button onClick={undo} style={{ flexShrink: 0, background: "none", border: "none", color: "#A5B4FC", fontWeight: 700, fontSize: 13, fontFamily: font.body, cursor: "pointer", padding: "2px 4px" }}>Undo</button>
+            )}
+            <button onClick={() => setToast(null)} aria-label="Dismiss" style={{ flexShrink: 0, background: "none", border: "none", color: "#9CA3AF", fontSize: 16, lineHeight: 1, cursor: "pointer", padding: "0 2px" }}>{"\u00D7"}</button>
+          </div>
+        )}
         {showQuickNote && (
           <NotesPanel note={quickNote} onSave={saveQuickNoteFn} onClose={() => setNotesOpen(false)} saving={saving}
             defaultDay={isCurrentWeek && todayName ? todayName : "Monday"} onSend={sendNotesToPlanner}
