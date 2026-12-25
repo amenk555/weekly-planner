@@ -30,6 +30,7 @@ const mergeStored = (key, base, local, remote) => {
   const pick = (l, b, r) => (same(l, b) ? r : l);
   if (key.startsWith("planner-week:")) {
     const out = { ...remote, priorities: pick(local.priorities, base.priorities, remote.priorities), days: {} };
+    if (local.prayLog || remote.prayLog) out.prayLog = [...new Set([...(remote.prayLog || []), ...(local.prayLog || [])])];
     const days = new Set([...Object.keys(remote.days || {}), ...Object.keys(local.days || {})]);
     days.forEach(d => {
       out.days[d] = {};
@@ -102,6 +103,18 @@ const LISTS = [
   { key: "Think", label: "Think", icon: "\u25B3" },
   { key: "Other", label: "Other", icon: "\u25CB" },
 ];
+
+// Seeded per week: picks 2 or 3 distinct weekdays (0=Mon..4=Fri), each with a random Morning/Afternoon block.
+const prayPlan = (weekKey) => {
+  let x = 2166136261;
+  for (const ch of `pray:${weekKey}`) { x ^= ch.charCodeAt(0); x = Math.imul(x, 16777619); }
+  x = (x >>> 0) || 1;
+  const rnd = () => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return (x >>> 0) / 4294967296; };
+  const days = [0, 1, 2, 3, 4];
+  for (let i = 4; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [days[i], days[j]] = [days[j], days[i]]; }
+  const count = rnd() < 0.5 ? 2 : 3;
+  return Object.fromEntries(days.slice(0, count).map(d => [d, rnd() < 0.5 ? "Morning" : "Afternoon"]));
+};
 
 const genId = () => Math.random().toString(36).substr(2, 9);
 const getWeekKey = (date) => {
@@ -1086,28 +1099,22 @@ export default function WeeklyPlanner() {
     () => setMobileView("week")
   );
 
-  // Auto-insert "Pray" 2-3 times per week on app load
-  const maybeAddPray = useCallback((wk) => {
+  // Auto-insert "Pray" on 2-3 random weekdays per week. The week's plan is derived from its key so every
+  // device picks the same days, and each day is logged on the week so a deleted "Pray" isn't re-added.
+  const maybeAddPray = useCallback((wk, weekKey) => {
     if (!wk) return wk;
     const today = new Date();
     const dayIdx = today.getDay() - 1;
-    if (dayIdx < 0 || dayIdx > 4) return wk; // skip weekends
+    if (dayIdx < 0 || dayIdx > 4) return wk;
+    const dateStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+    if ((wk.prayLog || []).includes(dateStr)) return wk;
+    const block = prayPlan(weekKey)[dayIdx];
+    if (!block) return wk;
     const dayName = DAYS[dayIdx];
-
-    // Check if "Pray" already exists today in any block
-    const alreadyHas = BLOCKS.some(b => (wk.days[dayName]?.[b.key] || []).some(t => t.text === "Pray" || t.text === "*Pray"));
-    if (alreadyHas) return wk;
-
-    // Use a seeded random based on the date so it's consistent per day
-    const dateStr = today.toISOString().split("T")[0];
-    const seed = dateStr.split("").reduce((a, c) => a + c.charCodeAt(0), 0);
-    // ~40% chance per day = roughly 2-3 days per 5-day week
-    if ((seed * 7 + dayIdx * 13) % 10 >= 4) return wk;
-
-    // Pick Morning or Afternoon randomly
-    const blockKey = (seed + dayIdx) % 2 === 0 ? "Morning" : "Afternoon";
+    const alreadyHas = BLOCKS.some(b => (wk.days[dayName]?.[b.key] || []).some(t => parseTaskText(t.text).display.trim().toLowerCase() === "pray"));
     const copy = JSON.parse(JSON.stringify(wk));
-    copy.days[dayName][blockKey].unshift({ id: genId(), text: "Pray", done: false });
+    copy.prayLog = [...(copy.prayLog || []), dateStr];
+    if (!alreadyHas) copy.days[dayName][block].unshift({ id: genId(), text: "Pray", done: false });
     return copy;
   }, []);
 
@@ -1124,7 +1131,7 @@ export default function WeeklyPlanner() {
         let wk = week || emptyWeek();
         // Only add Pray if viewing the current week
         if (currentWeek === getWeekKey(new Date())) {
-          const updated = maybeAddPray(wk);
+          const updated = maybeAddPray(wk, currentWeek);
           if (updated !== wk) {
             wk = updated;
             saveStorage(`planner-week:${currentWeek}`, wk);
